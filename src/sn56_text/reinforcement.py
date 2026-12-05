@@ -26,6 +26,63 @@ from .rewards import evaluate_groups
 ONLINE_KL_TARGET = 0.0055
 ONLINE_EXPORT_KL_TARGET = 0.0060
 CONTRACTION_SCALES = (0.7, 0.5, 0.35, 0.25, 0.15)
+ONLINE_STEP_CAP = 0.0045
+
+
+class OnlineConstraint:
+    """Price the worst prompt KL and adapt proposals from measured line searches."""
+
+    target = 0.00275  # midpoint of the desired operating band
+
+    def __init__(self):
+        self.integral = 0.0
+        self.price = 0.5
+        self.last_kl = self.target
+        self.rate_scale = 1.0
+        self.anchor_scale = 1.0
+        self.deep_cut = False
+
+    def feedback(self, accepted, cuts, worst, mean_kl):
+        """Use the realized step size and policy, including after rollback."""
+        self.observe(worst)
+        # The RTX run needed 1/128 on its first accepted step. Start the
+        # next search at the measured scale after an expensive cut.
+        deep_cut = not accepted or cuts >= 4
+        stalled = deep_cut and self.deep_cut
+        self.deep_cut = deep_cut
+        change = 2.0 if accepted and not cuts else 1.0
+        if stalled:
+            change = 0.5 ** max(1, cuts)
+        self.rate_scale = max(1 / 256, min(1.0, self.rate_scale * change))
+        # Locally KL is quadratic in the additive LoRA update BA. Pull the
+        # *old* B toward the frozen policy; keep the new Adam direction free
+        # to move tangentially. The nonlinear guard still checks each trial.
+        if not math.isfinite(mean_kl):
+            mean_kl = self.last_kl
+        if stalled:
+            pressure = max(
+                mean_kl / 0.001, self.last_kl / (0.75 * ONLINE_STEP_CAP), 1.0
+            )
+            scale = 1 / math.sqrt(pressure)
+            # A rounded or changing binding prompt can defeat the quadratic
+            # prediction. Retry a rejected anchor farther inside the ball.
+            if not accepted and self.anchor_scale < 1:
+                scale = min(scale, 0.5 * self.anchor_scale)
+            self.anchor_scale = scale
+        else:
+            self.anchor_scale = 1.0
+
+    def observe(self, worst):
+        self.last_kl = max(0, worst) if math.isfinite(worst) else ONLINE_STEP_CAP * 2
+        error = max(-1.0, min(1.0, self.last_kl / self.target - 1))
+        self.integral = max(-2.0, min(3.0, self.integral + 0.08 * error))
+        self.price = 0.5 * math.exp(0.5 * error + self.integral)
+
+    def rate(self, base, step, steps):
+        warmup = min(1.0, step / min(4, steps))
+        cosine = 0.75 + 0.25 * math.cos(math.pi * (step - 1) / max(steps - 1, 1))
+        headroom = math.sqrt(self.target / max(self.last_kl, self.target / 16))
+        return base * self.rate_scale * warmup * cosine * min(4.0, max(0.5, headroom))
 
 
 def offline(row):
@@ -259,7 +316,15 @@ class PolicyBatch:
         return group
 
     def backward(
-        self, ref, group, supplied, dual, prompt_count, *, sequence_reward=False
+        self,
+        ref,
+        group,
+        supplied,
+        dual,
+        prompt_count,
+        *,
+        sequence_reward=False,
+        mean_completion_tokens=1.0,
     ):
         prefix, base = ref
         length = prefix.size(1)
@@ -294,10 +359,11 @@ class PolicyBatch:
                 advantage = reward - center
                 divisor = self.limit
                 if sequence_reward:
-                    # Leave-one-out baseline. A terminal reward weights the sum
-                    # of token log-probs, independent of the rollout horizon.
+                    # One denominator for the sampled batch. A long answer
+                    # retains its token contributions without multiplying the
+                    # policy gradient relative to the per-prompt KL by horizon.
                     advantage *= len(group) / (len(group) - 1)
-                    divisor = 1
+                    divisor = mean_completion_tokens
                 loss += clipped_gradient(current, old, advantage, divisor) / len(group)
             if start == 0:
                 loss += dual.price * prompt_divergence(
@@ -306,9 +372,10 @@ class PolicyBatch:
             (loss / prompt_count).backward()
 
     @torch.no_grad()
-    def guard(self, refs, *, panel_event=None):
+    def guard(self, refs, *, panel_event=None, binding=None):
         safety, scores = [], []
         stable_scores = []
+        prefixes = []
         for prefix, base in refs:
             live = self.prompt_logits(prefix)
             base = base.to(live.device)
@@ -316,12 +383,16 @@ class PolicyBatch:
             stable = prompt_divergence(live, base, prefix.size(1))
             safety.append(torch.maximum(score, stable))
             scores.append(score)
+            if binding is not None:
+                prefixes.append(prefix)
             if panel_event is not None:
                 stable_scores.append(stable)
         safety = torch.nan_to_num(
             torch.stack(safety), nan=math.inf, posinf=math.inf, neginf=math.inf
         )
         worst = safety.amax()
+        if binding is not None:
+            binding[:] = [prefixes[safety.argmax().item()]]
         if dist.is_initialized():
             dist.all_reduce(worst, op=dist.ReduceOp.MAX)
         scores = torch.stack(scores)
@@ -346,9 +417,18 @@ class PolicyBatch:
             cost = prompt_divergence(live, base.to(live.device), prefix.size(1))
         return torch.autograd.grad(cost, outputs, allow_unused=True)
 
-    def panel_candidates(self, fixed, panel, outputs, original, refine, event):
+    def panel_candidates(
+        self,
+        fixed,
+        panel,
+        outputs,
+        original,
+        refine,
+        event,
+        *,
+        target=ONLINE_EXPORT_KL_TARGET,
+    ):
         """Yield measured export weights. The caller stops at a confirmed reward gain."""
-        target = ONLINE_EXPORT_KL_TARGET
         trials = event["panel_trials"] = []
 
         def check(panel_event=None):
@@ -401,7 +481,7 @@ class PolicyBatch:
                 set_scale(candidate[0])
         yield candidate
 
-    def dev_reward(self, rows, refs, seed=119):
+    def prompt_rewards(self, rows, refs, seed):
         values = []
         with torch.random.fork_rng(
             devices=[self.device] if self.device.type == "cuda" else []
@@ -410,24 +490,56 @@ class PolicyBatch:
             for i in range(0, len(rows), 4):
                 groups = self.rollouts(rows[i : i + 4], refs[i : i + 4])
                 values.extend(sum(r for _, r, _ in g) / len(g) for g in groups)
+        return values
+
+    def dev_reward(self, rows, refs, seed=119):
+        values = self.prompt_rewards(rows, refs, seed)
         return mean_across_ranks(sum(values) / len(values), self.device)
 
 
 @torch.no_grad()
-def constrained_step(opt, params, check, adapter_outputs=(), cap=0.005):
+def constrained_step(
+    opt,
+    params,
+    check,
+    adapter_outputs=(),
+    cap=0.005,
+    *,
+    normal=None,
+    anchor_outputs=(),
+    anchor_scale=1.0,
+):
     """Line search inside the caller's cap (standalone default 0.005)."""
     initial_rates = [group["lr"] for group in opt.param_groups]
     floors = [
-        min(group.setdefault("base_lr", group["lr"]), 1e-6)
+        min(group.setdefault("base_lr", group["lr"]), group.get("trial_floor", 1e-6))
         for group in opt.param_groups
     ]
     origin = {id(p): local(p).detach().clone() for p in params}
     opt.step()
+    if anchor_scale < 1:
+        for p in anchor_outputs:
+            local(p).add_(origin[id(p)], alpha=anchor_scale - 1)
     cuts = 0
+    worst, kls = check()
+    proposed = worst
+    if normal is not None and math.isfinite(worst) and worst > cap:
+        # Project the attempted Adam displacement onto the limiting prompt's
+        # linearized KL half-space. Bound the correction by that displacement:
+        # a noisy native KL cannot erase an accumulated adapter. Recheck the
+        # nonlinear policy and backtrack towards the original weights if needed.
+        gradients = normal()
+        pairs = [(p, g) for p, g in zip(params, gradients) if g is not None]
+        norm_sq = float(sum(g.square().sum() for _, g in pairs))
+        if math.isfinite(norm_sq) and norm_sq > 0:
+            step_sq = float(sum((p - origin[id(p)]).square().sum() for p, _ in pairs))
+            correction = min(
+                (worst - 0.9 * cap) / norm_sq, math.sqrt(step_sq / norm_sq)
+            )
+            for p, g in pairs:
+                p.add_(g, alpha=-correction)
+            worst, kls = check()
     while True:
-        worst, kls = check()
-        if not cuts:
-            proposed = worst
         if math.isfinite(worst) and worst <= cap:
             return True, cuts, proposed, worst, kls
         if cuts == 8 or all(g["lr"] <= f for g, f in zip(opt.param_groups, floors)):
@@ -442,6 +554,7 @@ def constrained_step(opt, params, check, adapter_outputs=(), cap=0.005):
                 local(p).lerp_(origin[id(p)], 1 - group["lr"] / old)
         if not math.isfinite(worst):
             break
+        worst, kls = check()
     for p in params:
         local(p).copy_(origin[id(p)])
     # A completely rejected direction gets no momentum on the next attempt.
@@ -527,6 +640,135 @@ def export_adapter(outputs):
         saved.clear()
 
 
+def online_split(train_rows, dev, calib, field):
+    """Reserve independent prompt groups before drawing the first training rollout."""
+
+    # The worker already hash-partitions prompt groups. Take distinct prompts
+    # from both holdouts, then fill the remaining slots from training.
+    held = {}
+    for split in (dev, calib):
+        independent = {}
+        for row in split:
+            independent.setdefault(row[field], row)
+            if len(independent) == 16:
+                break
+        held.update(independent)
+    train = [row for row in train_rows if row[field] not in held]
+    keys = list(dict.fromkeys(row[field] for row in train))
+    extra = min(32 - len(held), len(keys) // 4, max(0, len(keys) - 8))
+    extra_keys = {keys[i * len(keys) // extra] for i in range(extra)}
+    if extra_keys:
+        for row in train:
+            if row[field] in extra_keys:
+                held.setdefault(row[field], row)
+        train = [row for row in train if row[field] not in extra_keys]
+    return train, list(held.values())
+
+
+class OnlineSelection:
+    """Compare one KL-checked policy per look on paired, independent prompts."""
+
+    def __init__(self, batch, held, guards, seeds):
+        self.batch, self.held, self.guards, self.seeds = batch, held, guards, seeds
+        self.baseline = self.draws()
+        self.average = []
+        self.count = 0
+        self.best = (-math.inf, -math.inf)
+
+    def draws(self):
+        # A prompt is the sampling unit. Repeated completions, seeds and FSDP
+        # replicas do not supply extra degrees of freedom.
+        values = torch.tensor(
+            [self.batch.prompt_rewards(self.held, self.guards, s) for s in self.seeds],
+            dtype=torch.float64,
+            device=self.batch.device,
+        )
+        if dist.is_initialized():
+            dist.all_reduce(values)
+            values /= dist.get_world_size()
+        return values
+
+    @torch.no_grad()
+    def observe(self, params):
+        self.count += 1
+        if not self.average:
+            self.average = [local(p).detach().clone() for p in params]
+        else:
+            for avg, p in zip(self.average, params):
+                avg.lerp_(local(p).detach(), max(0.25, 1 / self.count))
+
+    def promote(self, step, params, outputs, check, panel_size, event, publish):
+        with export_adapter(params) as raw:
+            with torch.no_grad():
+                for p, avg in zip(params, self.average):
+                    local(p).copy_(avg)
+            worst, kls = check()
+            kind, scale = "ema", 1.0
+            if not math.isfinite(worst) or worst > ONLINE_STEP_CAP:
+                with torch.no_grad():
+                    for p, saved in zip(params, raw):
+                        local(p).copy_(saved)
+                kind = "iterate"
+                worst, kls = check()
+            elif 0 <= worst < 0.001 / 4:
+                # Deep inside the band, try one expansion *before* seeing any
+                # reward. Restore the measured EMA if the nonlinear check fails.
+                expansion = min(4.0, math.sqrt(0.001 / max(worst, 1e-12)))
+                with torch.no_grad():
+                    for p in outputs:
+                        local(p).mul_(expansion)
+                    expanded, scores = check()
+                if math.isfinite(expanded) and expanded <= ONLINE_STEP_CAP:
+                    scale, worst, kls = expansion, expanded, scores
+                else:
+                    with torch.no_grad():
+                        for p, avg in zip(params, self.average):
+                            local(p).copy_(avg)
+            event.update(panel_max_kl=worst, panel_adapter_scale=scale, estimate=kind)
+            if (
+                not math.isfinite(worst)
+                or worst > ONLINE_STEP_CAP
+                or not has_adapter_output(outputs, self.batch.device)
+            ):
+                return
+            values = self.draws()
+            gains = (values - self.baseline).mean(0)
+            gain = gains.mean().item()
+            se = gains.std().item() / math.sqrt(len(gains))
+            lower = gain - se
+            reward = values.mean().item()
+            event.update(
+                raw_dev_reward=reward, paired_gain=gain, paired_se=se, gain_lcb=lower
+            )
+            if not (gain > 0 and lower >= 0 and (lower, gain) > self.best):
+                return
+            native = kls[: len(self.held)]
+            field = self.batch.spec.get("field_prompt") or "prompt"
+            publish(
+                step,
+                "dev",
+                phase="online",
+                estimate=kind,
+                ema_updates=self.count,
+                raw_dev_reward=reward,
+                reward_by_seed=values.mean(1).tolist(),
+                baseline_reward=self.baseline.mean().item(),
+                gain_lcb=lower,
+                paired_se=se,
+                dev_loss=0.5 * mean_across_ranks(native.mean(), self.batch.device)
+                - reward,
+                max_dev_prompt_kl=worst,
+                training_panel_rows=panel_size,
+                panel_adapter_scale=scale,
+                dev_scorer_kl={
+                    hashlib.sha256(row[field].encode()).hexdigest(): value
+                    for row, value in zip(self.held, native.tolist())
+                },
+            )
+            self.best = (lower, gain)
+            event["selected"] = True
+
+
 def train_policy(task, train_rows, dev, calib=()):
     model, tok, device, args = task.model, task.tok, task.device, task.args
     model.eval()
@@ -548,10 +790,27 @@ def train_policy(task, train_rows, dev, calib=()):
     # PEFT's fp32 A/B projections must execute with deployment precision on
     # online jobs. Keep the historical warm-start optimizer and sampler intact.
     with nullcontext() if warm else torch.autocast(device.type, enabled=False):
-        optimize_policy(task, train_rows, dev, calib, warm, publish)
+        optimize_policy(
+            task,
+            train_rows,
+            dev,
+            calib,
+            warm,
+            publish,
+            single_prompt_export_cap=ONLINE_STEP_CAP,
+        )
 
 
-def optimize_policy(task, train_rows, dev, calib, warm, publish):
+def optimize_policy(
+    task,
+    train_rows,
+    dev,
+    calib,
+    warm,
+    publish,
+    *,
+    single_prompt_export_cap=ONLINE_EXPORT_KL_TARGET,
+):
     model, tok, device, args = task.model, task.tok, task.device, task.args
     limit = int(os.getenv("SN56_ROLLOUT_LENGTH", "64" if warm else "256"))
     if limit < 1:
@@ -574,7 +833,7 @@ def optimize_policy(task, train_rows, dev, calib, warm, publish):
         / (config.lora_alpha / config.r),
     )
     opt = torch.optim.AdamW(params, lr=lr, weight_decay=0, foreach=False)
-    dual = PromptConstraint(PROMPT_KL_CAP if warm else ONLINE_KL_TARGET)
+    dual = PromptConstraint(PROMPT_KL_CAP) if warm else OnlineConstraint()
     world = dist.get_world_size() if dist.is_initialized() else 1
     rank = dist.get_rank() if dist.is_initialized() else 0
     deadline = float(
@@ -582,10 +841,17 @@ def optimize_policy(task, train_rows, dev, calib, warm, publish):
     )
     held = list(dev[:8])
     if not warm:
-        held.extend(calib[:8])
+        train_rows, held = online_split(
+            train_rows,
+            list(dev),
+            list(calib),
+            args.dataset_type.get("field_prompt") or "prompt",
+        )
     guards = [batch.reference(row, holdout=True) for row in held]
     batch.preload(train_rows, guards[0][1])
-    epoch_steps = math.ceil(len(train_rows) / (2 * world))
+    # Sixteen generations across four independent prompt groups.
+    prompts_per_step = min(4, len(train_rows)) if not warm and len(held) >= 2 else 2
+    epoch_steps = math.ceil(len(train_rows) / (prompts_per_step * world))
     # Cover the entire small fixture at promotion. For larger jobs take an
     # evenly spaced panel from the hash-partitioned training data.
     panel_size = min(96, len(train_rows)) if not warm else 0
@@ -599,12 +865,31 @@ def optimize_policy(task, train_rows, dev, calib, warm, publish):
     # Common random numbers pair each proposal with the frozen policy. The
     # second stream checks whether a raw gain survives a fresh sample.
     seeds = (119,) if warm else (119, 211)
-    baseline_draws = [batch.dev_reward(held, guards, s) for s in seeds]
+    # Standalone callers with a single held prompt cannot estimate a prompt SE.
+    selection = (
+        OnlineSelection(batch, held, guards, seeds)
+        if not warm and len(held) >= 2
+        else None
+    )
+    baseline_draws = (
+        selection.baseline.mean(1).tolist()
+        if selection
+        else [batch.dev_reward(held, guards, s) for s in seeds]
+    )
     baseline_reward = sum(baseline_draws) / len(seeds)
     best_score, best_reward = math.inf, baseline_reward
     warm_end = time.monotonic() + 0.25 * max(0, deadline - time.monotonic())
     online_steps = 0
+    last_look = 0
+    clipped_last_step = False
     slowest = time.monotonic() - start
+    initial_kl = {}
+    if not warm:
+        worst, scores = batch.guard(guards)
+        initial_kl = {
+            "initial_max_dev_kl": worst,
+            "initial_mean_native_dev_kl": mean_across_ranks(scores.mean(), device),
+        }
     if primary():
         print(
             json.dumps(
@@ -614,6 +899,7 @@ def optimize_policy(task, train_rows, dev, calib, warm, publish):
                     "max_new_tokens": batch.limit,
                     "scheduled_steps": steps,
                     "dev_prompts": len(held),
+                    **initial_kl,
                 }
             ),
             flush=True,
@@ -637,20 +923,33 @@ def optimize_policy(task, train_rows, dev, calib, warm, publish):
             # Same external group sizes for sharded backwards.
             rows = [warm[(i - 1) % len(warm)]]
         else:
-            first = 2 * (online_steps * world + rank)
+            first = prompts_per_step * (online_steps * world + rank)
             online_steps += 1
-            rows = [train_rows[(first + j) % len(train_rows)] for j in range(2)]
+            rows = [
+                train_rows[(first + j) % len(train_rows)]
+                for j in range(prompts_per_step)
+            ]
         refs = [batch.reference(row) for row in rows]
         groups = (
             [batch.supplied(row) for row in rows]
             if supplied
-            else batch.rollouts(rows, refs, count=4 if warm else 8)
+            else batch.rollouts(rows, refs, count=4 if warm else 16 // prompts_per_step)
         )
         sampled = time.monotonic()
         opt.zero_grad(set_to_none=True)
+        mean_tokens = 1.0
+        if not warm:
+            tokens = sum(len(ids) for group in groups for ids, _, _ in group)
+            mean_tokens = tokens / sum(map(len, groups))
         for ref, group in zip(refs, groups):
             batch.backward(
-                ref, group, supplied, dual, len(rows), sequence_reward=not warm
+                ref,
+                group,
+                supplied,
+                dual,
+                len(rows),
+                sequence_reward=not warm,
+                mean_completion_tokens=mean_tokens,
             )
         norm = torch.nn.utils.clip_grad_norm_(params, 1.0)
         norm = float(norm.full_tensor() if hasattr(norm, "full_tensor") else norm)
@@ -658,47 +957,62 @@ def optimize_policy(task, train_rows, dev, calib, warm, publish):
             continue
         gradients_ready = time.monotonic()
 
-        def check(refs=refs):
-            return batch.guard(guards + refs)
+        binding = (
+            []
+            if selection
+            and clipped_last_step
+            and dual.anchor_scale == 1
+            and not dist.is_initialized()
+            else None
+        )
 
+        def check(refs=refs, binding=binding):
+            if not selection:
+                return batch.guard(guards + refs)
+            worst, kls = batch.guard(guards + refs, binding=binding)
+            if worst <= ONLINE_STEP_CAP:
+                # Early exit on the cheap guard. Every accepted update also
+                # clears the same fixed panel, including when batches change.
+                panel_binding = [] if binding is not None else None
+                panel_worst, _ = batch.guard(
+                    (batch.reference(row, holdout=True) for row in panel),
+                    binding=panel_binding,
+                )
+                if binding is not None and panel_worst > worst:
+                    binding[:] = panel_binding
+                worst = max(worst, panel_worst)
+            return worst, kls
+
+        if not warm:
+            planned = dual.rate(lr, i, steps)
+            opt.param_groups[0].update(lr=planned, trial_floor=planned / 256)
+
+        def normal(binding=binding):
+            prefix = binding[0]
+            ref = batch.prompt_logits(prefix, reference=True)
+            return batch.kl_normal((prefix, ref), params)
+
+        trial = {}
+        if not warm and dual.anchor_scale < 1.0:
+            trial.update(anchor_outputs=adapter_outputs, anchor_scale=dual.anchor_scale)
+        if binding is not None:
+            trial["normal"] = normal
         accepted, cuts, proposed, worst, kls = constrained_step(
-            opt, params, check, adapter_outputs, PROMPT_KL_CAP
+            opt,
+            params,
+            check,
+            adapter_outputs if warm else (),
+            PROMPT_KL_CAP if warm else ONLINE_STEP_CAP,
+            **trial,
         )
         scale = 1.0
-        if not warm:
-
-            def normal(index, fixed=guards + refs):
-                return batch.kl_normal(fixed[index], adapter_outputs)
-
-            scale, worst, kls = project_online_adapter(
-                adapter_outputs,
-                check,
-                worst,
-                kls,
-                None if dist.is_initialized() else normal,
-            )
-            if not (math.isfinite(worst) and worst <= ONLINE_KL_TARGET):
-                # A newly visited training guard can reject even the minimum scale.
-                # Reset Adam with its weights and record the actual recovery KL.
-                with torch.no_grad():
-                    for p in adapter_outputs:
-                        local(p).zero_()
-                scale = 0.0
-                opt.state.clear()
-                worst, kls = check()
-            accepted = (
-                accepted
-                and math.isfinite(worst)
-                and worst <= ONLINE_KL_TARGET
-                and scale > 0
-            )
         phase = "offline" if supplied else "online"
         event = {
             "step": i,
             "phase": phase,
             "accepted": accepted,
             "lr": opt.param_groups[0]["lr"],
-            "reductions": cuts,
+            "reductions": cuts if warm else 0,
             "proposed_kl": proposed,
             "max_prompt_kl": worst,
             "selected": False,
@@ -712,15 +1026,45 @@ def optimize_policy(task, train_rows, dev, calib, warm, publish):
             "trust_seconds": time.monotonic() - gradients_ready,
         }
         if not warm:
-            event["adapter_scale"] = scale
+            mean_kl = mean_across_ranks(kls[: len(held)].mean(), device)
+            event.update(
+                anchor_scale=dual.anchor_scale,
+                mean_dev_kl=mean_kl,
+                proposal_rate_scale=dual.rate_scale,
+                mean_completion_tokens=mean_tokens,
+                adapter_scale=scale,
+                backtracks=cuts,
+                scheduled_lr=planned,
+                step_fraction=event["lr"] / planned if accepted else 0.0,
+                kl_normal_trial=binding is not None
+                and math.isfinite(proposed)
+                and proposed > ONLINE_STEP_CAP,
+            )
+            dual.feedback(accepted, cuts, worst, mean_kl)
+            clipped_last_step = not accepted or cuts >= 2
+            opt.param_groups[0]["lr"] = dual.rate(lr, min(i + 1, steps), steps)
+            if selection and accepted:
+                selection.observe(params)
         if warm and math.isfinite(proposed):
             dual.observe(proposed)
-        if accepted and not cuts and scale == 1 and norm > 0:
+        if warm and accepted and not cuts and scale == 1 and norm > 0:
             opt.param_groups[0]["lr"] = dual.recover_lr(event["lr"], lr, worst)
         event.update(beta_kl_next=dual.price, next_lr=opt.param_groups[0]["lr"])
         # Longer online validations reserve time for fresh training groups.
         early_check = bool(warm) and best_score == math.inf
-        if accepted and (early_check or i == steps or online_steps == 1 or i % 8 == 0):
+        if selection:
+            # One reward evaluation per look. Space later comparisons
+            # geometrically to limit selection bias and reserve rollout time.
+            first_feasible = accepted and selection.count == 1
+            look = first_feasible or i == steps or (i >= 8 and i & (i - 1) == 0)
+            if selection.count > last_look and look:
+                selection.promote(
+                    i, params, adapter_outputs, check, panel_size, event, publish
+                )
+                last_look = selection.count
+        elif accepted and (
+            early_check or i == steps or online_steps == 1 or i % 8 == 0
+        ):
             with (
                 export_adapter(adapter_outputs) if panel else nullcontext() as original
             ):
@@ -732,6 +1076,7 @@ def optimize_policy(task, train_rows, dev, calib, warm, publish):
                         original,
                         math.isfinite(best_score),
                         event,
+                        target=single_prompt_export_cap,
                     )
                     if panel
                     else [(scale, worst, kls)]
@@ -740,9 +1085,9 @@ def optimize_policy(task, train_rows, dev, calib, warm, publish):
                     if panel:
                         event.update(panel_max_kl=worst, panel_adapter_scale=scale)
                         event["skipped_zero_adapter"] = not (
-                            scale > 0
+                            scale >= 0.35
                             and math.isfinite(worst)
-                            and worst <= ONLINE_EXPORT_KL_TARGET
+                            and worst <= single_prompt_export_cap
                             and has_adapter_output(adapter_outputs, device)
                         )
                         if event["skipped_zero_adapter"]:
